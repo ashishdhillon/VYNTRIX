@@ -104,6 +104,18 @@ export function dailyRunOutcome(params: {
         'No AI provider key configured (set GROQ_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY or ANTHROPIC_API_KEY); nothing was synthesised or shipped.',
     };
   }
+  if (params.reportCommitted) {
+    // The report landed on GitHub, so the run shipped an honest trace even
+    // if discovery/analysis partially failed (e.g. provider rate limits).
+    // Fail loudly only when nothing at all shipped.
+    return {
+      exitCode: 0,
+      reason:
+        params.reportStatus === 'failed' || params.globalError
+          ? 'Daily report committed to GitHub; failures are recorded in the report for follow-up.'
+          : 'Daily report committed to GitHub.',
+    };
+  }
   if (params.reportStatus === 'failed') {
     return {
       exitCode: 1,
@@ -125,9 +137,7 @@ export function dailyRunOutcome(params: {
   }
   return {
     exitCode: 0,
-    reason: params.reportCommitted
-      ? 'Daily report committed to GitHub.'
-      : `${params.commitsVerified} verified commit(s) shipped.`,
+    reason: `${params.commitsVerified} verified commit(s) shipped.`,
   };
 }
 
@@ -263,10 +273,12 @@ export class DailyEngineeringEngine {
       // ── STEP 2 & 3: AI INTELLIGENCE ANALYSIS & PRIORITISATION ──────────────
       let proposedTasks: ProposedImprovement[] = [];
       if (this.gateway.hasConfiguredProvider()) {
+       try {
         const analysis = await this.gateway.generateJson<{
           improvements: ProposedImprovement[];
-        }>({
+}>({
           temperature: 0.25,
+          maxTokens: 2048,
           systemInstruction: `You are VYNTRIX Chief Engineering Intelligence analyzing real repository telemetry.
 Propose up to ${maxCommits} genuine, concrete, testable improvements across the inspected repositories (focusing on unit tests, security hardening, edge-case bug fixes, performance optimizations, or missing validation—NEVER trivial formatting or meaningless README whitespace edits).
 Each targetFiles entry MUST be an existing file or a new test file under test/ inside the chosen repoFullName.`,
@@ -341,6 +353,13 @@ Each targetFiles entry MUST be an existing file or a new test file under test/ i
           },
         });
         proposedTasks = (analysis.data.improvements ?? []).slice(0, maxCommits);
+       } catch (analysisErr) {
+        // Rate limits / invalid model JSON must not abort the whole run:
+        // record it, still write + commit the daily report below.
+        failedOperations.push(
+          `AI analysis failed: ${analysisErr instanceof Error ? analysisErr.message : String(analysisErr)}`,
+        );
+       }
       } else {
         failedOperations.push(
           'No AI model provider configured; autonomous code improvement synthesis skipped.',
@@ -409,7 +428,7 @@ Each targetFiles entry MUST be an existing file or a new test file under test/ i
             fs.existsSync(safeFull) &&
             !fs.statSync(safeFull).isDirectory()
           ) {
-            currentFiles[rel] = fs.readFileSync(safeFull, 'utf8').slice(0, 12000);
+            currentFiles[rel] = fs.readFileSync(safeFull, 'utf8').slice(0, 4000);
           }
         }
 
@@ -417,6 +436,7 @@ Each targetFiles entry MUST be an existing file or a new test file under test/ i
         try {
           const patchRes = await this.gateway.generateJson<ProposedPatch>({
             temperature: 0.15,
+            maxTokens: 4096,
             systemInstruction: `You are ${task.assignedAgent} inside VYNTRIX executing a genuine engineering improvement.
 Produce exact, syntactically valid, tested file contents. Never make empty or cosmetic edits. Keep existing exports and tests intact.`,
             messages: [
@@ -728,12 +748,59 @@ Produce exact, syntactically valid, tested file contents. Never make empty or co
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       failedOperations.push(msg);
-      return this.store.updateDailyEngineeringReport(report.id, {
+      const summaryMarkdown = [
+        `# VYNTRIX Daily Engineering Report — ${ist.dateIst}`,
+        '',
+        'Daily Engineering Workflow failed before completion.',
+        '',
+        '## Failed Operations',
+        ...failedOperations.map((f) => `- ${f}`),
+      ].join('\n');
+      // Even a failed run should leave its report on GitHub, not only in
+      // the ephemeral runner. Best-effort: never mask the original error.
+      let reportCommitted = false;
+      try {
+        const dailyDir = path.join(this.config.reportsDir, 'daily');
+        fs.mkdirSync(dailyDir, { recursive: true });
+        const reportFiles = [
+          path.join(dailyDir, `${ist.dateIst}.md`),
+          path.join(this.config.reportsDir, `daily-engineering-${ist.dateIst}.md`),
+        ];
+        for (const f of reportFiles) fs.writeFileSync(f, summaryMarkdown, 'utf8');
+        const token = this.store.getGithubToken(
+          workspaceId,
+          this.config.githubToken,
+        );
+        if (shouldCommitDailyReport() && token) {
+          const relReportFiles = reportFiles
+            .map((f) => path.relative(this.config.rootDir, f).replace(/\\/g, '/'))
+            .filter((rel) => rel && !rel.startsWith('..'));
+          const commitRes = await this.ecosystem.commitPushAndVerify({
+            workspaceId,
+            repoPath: this.config.rootDir,
+            repoFullName: this.ecosystem.getMainRepoFullName(workspaceId),
+            filesToStage: relReportFiles,
+            commitMessage: `docs(reports): daily engineering report ${ist.dateIst}`,
+          });
+          reportCommitted = commitRes.verifiedOnGithub;
+        }
+      } catch (reportErr) {
+        const rmsg =
+          reportErr instanceof Error ? reportErr.message : String(reportErr);
+        if (/empty commit|no net changes/i.test(rmsg)) {
+          reportCommitted = true;
+        } else {
+          failedOperations.push(`Daily report commit failed: ${rmsg}`);
+        }
+      }
+      const failedReport = this.store.updateDailyEngineeringReport(report.id, {
         status: 'failed',
         failedOperations,
-        summaryMarkdown: `Daily Engineering Workflow failed: ${msg}`,
+        summaryMarkdown,
         completedAt: new Date().toISOString(),
       })!;
+      failedReport.reportCommitted = reportCommitted;
+      return failedReport;
     }
   }
 }

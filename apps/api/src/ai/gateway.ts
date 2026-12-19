@@ -14,25 +14,116 @@ import {
   type ResolvedProvider,
 } from './types.js';
 
+/**
+ * Repair JSON truncated by a model hitting its output limit: close an open
+ * string, drop a dangling key/colon/comma, remove trailing commas and close
+ * every open bracket in stack order. Best-effort only; callers still validate
+ * the parsed shape, and generateJson retries once if this fails.
+ */
+export function repairTruncatedJson(candidate: string): string {
+  let text = candidate.trim();
+  const stripDangling = (t: string): string => {
+    for (;;) {
+      const stripped = t
+        .replace(/,\s*"[^"\\]*(?:\\.[^"\\]*)*"\s*:?\s*$/, '')
+        .replace(/[{,]\s*"[^"\\]*(?:\\.[^"\\]*)*"\s*:\s*$/, (m) =>
+          m.startsWith('{') ? '{' : '',
+        )
+        .replace(/,\s*$/, '');
+      if (stripped === t) return t;
+      t = stripped;
+    }
+  };
+  text = stripDangling(text);
+  const scan = (t: string) => {
+    const stack: string[] = [];
+    let inString = false;
+    let escaped = false;
+    let stringStart = -1;
+    for (let i = 0; i < t.length; i++) {
+      const ch = t[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        stringStart = i;
+      } else if (ch === '{' || ch === '[') stack.push(ch);
+      else if (ch === '}' || ch === ']') stack.pop();
+    }
+    return { stack, inString, escaped, stringStart };
+  };
+  let state = scan(text);
+  if (state.inString) {
+    const before = text.slice(0, state.stringStart).trimEnd();
+    const prev = before[before.length - 1];
+    if (
+      (prev === '{' || prev === ',') &&
+      state.stack[state.stack.length - 1] === '{'
+    ) {
+      // Truncated mid-key: drop the partial key entirely.
+      text = stripDangling(before.replace(/,\s*$/, ''));
+    } else {
+      if (state.escaped) text += '\\';
+      text += '"';
+    }
+    state = scan(text);
+  }
+  text = text.replace(/,\s*([}\]])/g, '$1').replace(/,\s*$/, '');
+  const stack = [...state.stack];
+  while (stack.length > 0) {
+    text += stack.pop() === '{' ? '}' : ']';
+  }
+  return text;
+}
+
+function firstBalancedJson(candidate: string): string | null {
+  const start = candidate.search(/[{[]/);
+  if (start === -1) return null;
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < candidate.length; i++) {
+    const ch = candidate[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{' || ch === '[') stack.push(ch);
+    else if (ch === '}' || ch === ']') {
+      stack.pop();
+      if (stack.length === 0) return candidate.slice(start, i + 1);
+    }
+  }
+  return candidate.slice(start); // truncated: caller repairs it
+}
+
 export function extractJsonObject<T>(raw: string): T {
   const trimmed = raw.trim();
-  const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fencedMatch ? fencedMatch[1].trim() : trimmed;
-  try {
-    return JSON.parse(candidate) as T;
-  } catch {
-    const firstBrace = candidate.indexOf('{');
-    const lastBrace = candidate.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      return JSON.parse(candidate.slice(firstBrace, lastBrace + 1)) as T;
+  const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)(?:```|$)/i);
+  const candidate = (fencedMatch ? fencedMatch[1] : trimmed).trim();
+  const attempts = [
+    candidate,
+    firstBalancedJson(candidate),
+    firstBalancedJson(candidate)
+      ? repairTruncatedJson(firstBalancedJson(candidate)!)
+      : null,
+    repairTruncatedJson(candidate),
+  ].filter((a): a is string => Boolean(a));
+  for (const attempt of attempts) {
+    try {
+      return JSON.parse(attempt) as T;
+    } catch {
+      // try the next, more repaired, candidate
     }
-    const firstBracket = candidate.indexOf('[');
-    const lastBracket = candidate.lastIndexOf(']');
-    if (firstBracket !== -1 && lastBracket > firstBracket) {
-      return JSON.parse(candidate.slice(firstBracket, lastBracket + 1)) as T;
-    }
-    throw new Error(`Model did not return valid JSON: ${trimmed.slice(0, 200)}`);
   }
+  throw new Error(`Model did not return valid JSON: ${trimmed.slice(0, 200)}`);
 }
 
 export interface ProviderUsageMetrics {
@@ -331,8 +422,27 @@ export class ModelGateway {
     provider: ResolvedProvider;
   }> {
     const res = await this.generate(options);
-    const data = extractJsonObject<T>(res.text);
-    return { data, raw: res, provider: res.provider };
+    try {
+      const data = extractJsonObject<T>(res.text);
+      return { data, raw: res, provider: res.provider };
+    } catch {
+      // One compact retry: truncated/verbose model JSON is common on free
+      // tiers with small TPM budgets. Keep strings short so it fits.
+      const retry = await this.generate({
+        ...options,
+        maxTokens: Math.min(options.maxTokens ?? 2048, 4096),
+        messages: [
+          ...options.messages,
+          {
+            role: 'user',
+            content:
+              'Your previous reply was not valid, complete JSON. Reply ONLY with compact valid JSON matching the requested schema. No markdown fences, no commentary, keep every string short so the JSON is not truncated.',
+          },
+        ],
+      });
+      const data = extractJsonObject<T>(retry.text);
+      return { data, raw: retry, provider: retry.provider };
+    }
   }
 
   async testProviderById(providerId: string): Promise<ProviderTestResult> {

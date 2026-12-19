@@ -351,7 +351,7 @@ export class GlobalIntelligenceEngine {
     }
 
     const evidenceInput = scan.rawItems
-      .slice(0, 14)
+      .slice(0, 8)
       .map(
         (item, idx) =>
           `[${idx + 1}] Source: ${item.sourceName} | Domain: ${item.domain} | URL: ${item.sourceUrl}\nTitle: ${item.title}\nExcerpt: ${item.snippet}`,
@@ -360,11 +360,12 @@ export class GlobalIntelligenceEngine {
 
     const analysis = await this.gateway.generateJson<{
       problems: AnalyzedProblemCandidate[];
-    }>({
+}>({
       temperature: 0.25,
+      maxTokens: 2048,
       systemInstruction: `You are the VYNTRIX Global Problem Intelligence & Solution Decision Engine.
 Analyze the provided real public evidence items ONLY (never invent URLs or fabricate external problems).
-Select up to 4 real, non-trivial engineering or software opportunities strictly grounded in those items.
+Select up to 3 real, non-trivial engineering or software opportunities strictly grounded in those items.
 For each item:
 - sourceUrl MUST exactly match one of the provided URLs.
 - Classify honestly as confirmed_problem, reported_problem, emerging_opportunity, research_hypothesis, or unverified_claim.

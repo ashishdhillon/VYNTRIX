@@ -548,7 +548,7 @@ Mandatory files:
       providerId: input.providerId,
       model: input.model,
       temperature: 0.2,
-      maxTokens: 16384,
+      maxTokens: 8192,
       systemInstruction: [
         'You are the VYNTRIX Autonomous Application Factory & Multi-Language Software Factory coordinating Software Architect, Language Engineers (C, C++, Python, Java, Node.js), Security Engineer, Test Engineer, and Documentation Agent.',
         '',

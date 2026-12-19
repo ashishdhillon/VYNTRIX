@@ -8,7 +8,71 @@ import type {
 } from '../types.js';
 import { ProviderExecutionError } from '../types.js';
 
+
+/** Groq's free tier: 8k tokens/minute and no json_schema response_format. */
+export function isGroqBaseUrl(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname.endsWith('groq.com');
+  } catch {
+    return /groq\.com/i.test(baseUrl);
+  }
+}
+
+export function responseFormatFor(
+  baseUrl: string,
+  jsonSchema: Record<string, unknown>,
+): Record<string, unknown> {
+  if (isGroqBaseUrl(baseUrl)) {
+    // gpt-oss on Groq rejects json_schema; json_object + schema in the
+    // system prompt is the supported structured-output mode there.
+    return { type: 'json_object' };
+  }
+  return {
+    type: 'json_schema',
+    json_schema: { name: 'vyntrix_structured_output', schema: jsonSchema },
+  };
+}
+
+/**
+ * Requested max_tokens counts against Groq's 8k TPM budget, so an uncapped
+ * 16k request 429s before it starts. Cap Groq output; default small.
+ */
+export function capMaxTokensForProvider(
+  baseUrl: string,
+  requested: number | undefined,
+): number | undefined {
+  if (!isGroqBaseUrl(baseUrl)) return requested;
+  return Math.min(requested ?? 2048, 4096);
+}
+
+/** Parse Retry-After header or Groq's "try again in 15.25s" / "in 1m2s". */
+export function parseRetryAfterMs(
+  retryAfterHeader: string | null,
+  bodyText: string,
+  attempt: number,
+): number {
+  if (retryAfterHeader) {
+    const secs = Number(retryAfterHeader);
+    if (Number.isFinite(secs) && secs >= 0) return secs * 1000;
+    const when = Date.parse(retryAfterHeader);
+    if (!Number.isNaN(when)) return Math.max(0, when - Date.now());
+  }
+  const m = bodyText.match(
+    /try again in\s+(?:(\d+(?:\.\d+)?)m)?\s*(\d+(?:\.\d+)?)s/i,
+  );
+  if (m) return Math.round((Number(m[1] ?? 0) * 60 + Number(m[2])) * 1000);
+  return Math.min(1000 * 2 ** attempt, 30000);
+}
+
+const sleep = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 export class OpenAICompatibleAdapter implements ProviderAdapter {
+  constructor(
+    private readonly sleepFn: (ms: number) => Promise<void> = sleep,
+    private readonly maxRateLimitRetries = 3,
+  ) {}
+
   private baseUrl(provider: ResolvedProvider): string {
     return (provider.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
   }
@@ -22,8 +86,19 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     const model = options.model || provider.defaultModel || 'gpt-4o-mini';
 
     const messages: Array<Record<string, unknown>> = [];
-    if (options.systemInstruction) {
-      messages.push({ role: 'system', content: options.systemInstruction });
+    const groqJson = Boolean(options.jsonSchema) && isGroqBaseUrl(base);
+    if (options.systemInstruction || groqJson) {
+      messages.push({
+        role: 'system',
+        content: [
+          options.systemInstruction ?? '',
+          groqJson
+            ? `Respond ONLY with valid JSON matching this JSON Schema:\n${JSON.stringify(options.jsonSchema)}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+      });
     }
     for (const msg of options.messages) {
       if (msg.role === 'user') {
@@ -61,8 +136,9 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     if (typeof options.temperature === 'number') {
       body.temperature = options.temperature;
     }
-    if (typeof options.maxTokens === 'number') {
-      body.max_tokens = options.maxTokens;
+    const cappedMaxTokens = capMaxTokensForProvider(base, options.maxTokens);
+    if (typeof cappedMaxTokens === 'number') {
+      body.max_tokens = cappedMaxTokens;
     }
     if (options.tools && options.tools.length > 0) {
       body.tools = options.tools.map((t) => ({
@@ -75,13 +151,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       }));
     }
     if (options.jsonSchema) {
-      body.response_format = {
-        type: 'json_schema',
-        json_schema: {
-          name: 'vyntrix_structured_output',
-          schema: options.jsonSchema,
-        },
-      };
+      body.response_format = responseFormatFor(base, options.jsonSchema);
     }
 
     const headers: Record<string, string> = {
@@ -97,18 +167,30 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       body.stream_options = { include_usage: true };
     }
 
-    const res = await fetch(`${base}/chat/completions`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: options.signal,
-    });
-
-    if (!res.ok) {
+    let res: Response;
+    for (let attempt = 0; ; attempt++) {
+      res = await fetch(`${base}/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: options.signal,
+      });
+      if (res.ok) break;
       const errText = await res.text().catch(() => '');
-      throw new ProviderExecutionError(
-        `OpenAI-compatible API (${res.status}): ${errText || res.statusText}`,
+      const retryable = res.status === 429 || res.status === 503;
+      if (!retryable || attempt >= this.maxRateLimitRetries) {
+        throw new ProviderExecutionError(
+          `OpenAI-compatible API (${res.status}): ${errText || res.statusText}`,
+        );
+      }
+      // Honour the provider's own retry delay (Groq TPM resets per minute);
+      // cap so a daily run cannot hang indefinitely.
+      const waitMs = Math.min(
+        parseRetryAfterMs(res.headers.get('retry-after'), errText, attempt) +
+          250,
+        65000,
       );
+      await this.sleepFn(waitMs);
     }
 
     if (useStream && res.body) {
