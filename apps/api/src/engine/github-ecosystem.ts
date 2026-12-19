@@ -22,6 +22,44 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+export const GITHUB_EXTRAHEADER_KEY = 'http.https://github.com/.extraheader';
+
+/**
+ * Build `git push` args carrying exactly one Authorization header.
+ *
+ * actions/checkout (persist-credentials, the default) already writes an
+ * `http.https://github.com/.extraheader` AUTHORIZATION entry into the
+ * repo's local git config. Adding ours on top via `-c` made git send both,
+ * and GitHub rejected the push with `Duplicate header: "Authorization"`.
+ * An empty extraheader value resets the accumulated header list (see
+ * git-config(1), http.extraHeader), so resetting first and then setting
+ * ours yields a single header in Actions and locally, without mutating
+ * the user's git config.
+ */
+export function buildGithubPushArgs(params: {
+  token: string;
+  branch: string;
+  isDetachedHead?: boolean;
+}): string[] {
+  const basic = Buffer.from(`x-access-token:${params.token}`).toString(
+    'base64',
+  );
+  const args = [
+    '-c',
+    `${GITHUB_EXTRAHEADER_KEY}=`,
+    '-c',
+    `${GITHUB_EXTRAHEADER_KEY}=AUTHORIZATION: basic ${basic}`,
+    'push',
+  ];
+  if (params.isDetachedHead) {
+    // No upstream to track from a detached HEAD; push HEAD to the branch.
+    args.push('origin', `HEAD:${params.branch}`);
+  } else {
+    args.push('-u', 'origin', params.branch);
+  }
+  return args;
+}
+
 const ISSUE_LABELS: Array<{ name: string; color: string; description: string }> = [
   { name: 'bug', color: 'd73a4a', description: 'Something is broken or failing tests' },
   { name: 'enhancement', color: 'a2eeef', description: 'Improvement to existing functionality' },
@@ -742,7 +780,11 @@ export class GithubEcosystemEngine {
     }
   }
 
-  private async runGit(repoPath: string, args: string[]): Promise<string> {
+  private async runGit(
+    repoPath: string,
+    args: string[],
+    extraSecrets: string[] = [],
+  ): Promise<string> {
     try {
       const { stdout } = await execFileAsync('git', args, {
         cwd: repoPath,
@@ -750,10 +792,13 @@ export class GithubEcosystemEngine {
       });
       return stdout.trim();
     } catch (err) {
-      // Git errors can echo remote URLs / extraheader credentials.
+      // Git errors can echo remote URLs / extraheader credentials. The
+      // push token may come from the store rather than config, so redact
+      // both (redactSecrets also covers the base64 Basic form).
       throw new Error(
         redactSecrets(err instanceof Error ? err.message : String(err), [
           this.config.githubToken,
+          ...extraSecrets,
         ]),
       );
     }
@@ -835,15 +880,11 @@ export class GithubEcosystemEngine {
       await this.runGit(params.repoPath, ['remote', 'add', 'origin', remoteUrl]);
     }
 
-    const basic = Buffer.from(`x-access-token:${token}`).toString('base64');
-    await this.runGit(params.repoPath, [
-      '-c',
-      `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic}`,
-      'push',
-      '-u',
-      'origin',
-      isDetachedHead ? `HEAD:${branch}` : branch,
-    ]);
+    await this.runGit(
+      params.repoPath,
+      buildGithubPushArgs({ token, branch, isDetachedHead }),
+      [token],
+    );
 
     // Verify commit actually exists on GitHub
     const verifyRes = await fetch(
