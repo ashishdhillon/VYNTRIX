@@ -815,13 +815,16 @@ export class GithubEcosystemEngine {
     await this.runGit(params.repoPath, ['commit', '-m', params.commitMessage]);
     const commitSha = await this.runGit(params.repoPath, ['rev-parse', 'HEAD']);
 
+    const detectedBranch = await this.runGit(params.repoPath, [
+      'rev-parse',
+      '--abbrev-ref',
+      'HEAD',
+    ]).catch(() => 'main');
+    // actions/checkout leaves a detached HEAD; pushing `HEAD` as a branch
+    // name fails, so target main explicitly via a HEAD:main refspec below.
+    const isDetachedHead = !params.branch && detectedBranch === 'HEAD';
     const branch = assertBranchName(
-      params.branch ||
-        (await this.runGit(params.repoPath, [
-          'rev-parse',
-          '--abbrev-ref',
-          'HEAD',
-        ]).catch(() => 'main')),
+      params.branch || (isDetachedHead ? 'main' : detectedBranch),
     );
 
     const remoteUrl = `https://github.com/${params.repoFullName}.git`;
@@ -839,7 +842,7 @@ export class GithubEcosystemEngine {
       'push',
       '-u',
       'origin',
-      branch,
+      isDetachedHead ? `HEAD:${branch}` : branch,
     ]);
 
     // Verify commit actually exists on GitHub

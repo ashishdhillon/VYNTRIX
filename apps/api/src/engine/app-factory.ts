@@ -13,6 +13,34 @@ import type { AppRunner } from './app-runner.js';
 
 const execFileAsync = promisify(execFile);
 
+let cachedPythonCommand: string | null = null;
+
+/**
+ * Ubuntu/GitHub Actions runners provide `python3`, not `python`; Windows
+ * usually provides `python`/`py`. Resolve once instead of assuming `python`,
+ * which made every generated Python app (and the test suite) fail
+ * verification on Linux runners.
+ */
+export async function resolvePythonCommand(): Promise<string> {
+  if (cachedPythonCommand) return cachedPythonCommand;
+  const candidates =
+    process.platform === 'win32'
+      ? ['python', 'py', 'python3']
+      : ['python3', 'python'];
+  for (const candidate of candidates) {
+    try {
+      await execFileAsync(candidate, ['--version'], { timeout: 10000 });
+      cachedPythonCommand = candidate;
+      return candidate;
+    } catch {
+      // try next candidate
+    }
+  }
+  throw new Error(
+    `No Python interpreter found (tried: ${candidates.join(', ')}). Install Python 3 to verify Python applications.`,
+  );
+}
+
 interface GeneratedAppBlueprint {
   name: string;
   slug: string;
@@ -180,9 +208,20 @@ export async function verifyMultiLanguageApplication(
     }
     const buildLogs: string[] = [];
     let buildOk = true;
+    let pythonCmd: string;
+    try {
+      pythonCmd = await resolvePythonCommand();
+    } catch (err) {
+      return {
+        buildOk: false,
+        buildLog: err instanceof Error ? err.message : String(err),
+        testOk: false,
+        testLog: 'Skipped tests: no Python interpreter available.',
+      };
+    }
     for (const f of pyFiles) {
       try {
-        await execFileAsync('python', ['-m', 'py_compile', f], {
+        await execFileAsync(pythonCmd, ['-m', 'py_compile', f], {
           cwd: appRoot,
           timeout: 15000,
         });
@@ -203,7 +242,7 @@ export async function verifyMultiLanguageApplication(
     } else {
       try {
         const { stdout, stderr } = await execFileAsync(
-          'python',
+          pythonCmd,
           ['-m', 'unittest', 'discover', '-s', 'tests', '-v'],
           { cwd: appRoot, timeout: 30000 },
         );

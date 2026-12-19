@@ -776,6 +776,8 @@ export interface DailyEngineeringReportDTO {
   summaryMarkdown: string;
   startedAt: string;
   completedAt: string | null;
+  /** True when the daily report file itself was committed+verified on GitHub (Actions runs). */
+  reportCommitted?: boolean;
   items: DailyCommitItemDTO[];
 }
 

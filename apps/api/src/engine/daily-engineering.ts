@@ -71,6 +71,66 @@ function isSubstantiveChange(oldContent: string, newContent: string): boolean {
   return norm(oldContent) !== norm(newContent) && newContent.trim().length > 0;
 }
 
+/**
+ * In GitHub Actions the runner filesystem is discarded, so a report that is
+ * only written locally is lost. Commit it there (or when explicitly opted
+ * in); local/server runs keep the report on disk unless opted in.
+ */
+export function shouldCommitDailyReport(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return (
+    env.GITHUB_ACTIONS === 'true' ||
+    env.VYNTRIX_COMMIT_DAILY_REPORT === '1' ||
+    env.VYNTRIX_COMMIT_DAILY_REPORT === 'true'
+  );
+}
+
+/**
+ * A daily run must not report success when nothing shipped. Returns the
+ * process exit code the CLI should use, with a human-readable reason.
+ */
+export function dailyRunOutcome(params: {
+  providerConfigured: boolean;
+  globalError?: string | null;
+  reportStatus: DailyEngineeringReportDTO['status'];
+  commitsVerified: number;
+  reportCommitted: boolean;
+}): { exitCode: number; reason: string } {
+  if (!params.providerConfigured) {
+    return {
+      exitCode: 1,
+      reason:
+        'No AI provider key configured (set GROQ_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY or ANTHROPIC_API_KEY); nothing was synthesised or shipped.',
+    };
+  }
+  if (params.reportStatus === 'failed') {
+    return {
+      exitCode: 1,
+      reason: 'Daily engineering workflow failed; see failed operations in the report.',
+    };
+  }
+  if (params.commitsVerified === 0 && !params.reportCommitted) {
+    return {
+      exitCode: 1,
+      reason:
+        'Daily run shipped nothing: zero verified commits and the daily report was not committed. Check provider key, GITHUB_TOKEN permissions, and failed operations above.',
+    };
+  }
+  if (params.globalError && params.commitsVerified === 0) {
+    return {
+      exitCode: 1,
+      reason: `Global discovery failed (${params.globalError}) and no verified commits shipped.`,
+    };
+  }
+  return {
+    exitCode: 0,
+    reason: params.reportCommitted
+      ? 'Daily report committed to GitHub.'
+      : `${params.commitsVerified} verified commit(s) shipped.`,
+  };
+}
+
 export class DailyEngineeringEngine {
   constructor(
     private readonly store: VyntrixStore,
@@ -565,19 +625,63 @@ Produce exact, syntactically valid, tested file contents. Never make empty or co
       fs.mkdirSync(this.config.reportsDir, { recursive: true });
       const dailyDir = path.join(this.config.reportsDir, 'daily');
       fs.mkdirSync(dailyDir, { recursive: true });
-      fs.writeFileSync(
+      const reportFiles = [
         path.join(dailyDir, `${ist.dateIst}.md`),
-        summaryMd,
-        'utf8',
-      );
-      fs.writeFileSync(
         path.join(this.config.reportsDir, `daily-engineering-${ist.dateIst}.md`),
-        summaryMd,
-        'utf8',
-      );
+      ];
+      for (const f of reportFiles) fs.writeFileSync(f, summaryMd, 'utf8');
+
+      // Ship the report itself. Previously it was only written to the
+      // (ephemeral) runner disk, so a green Actions run left no trace on
+      // main. In Actions / when opted in, commit + push + verify it.
+      let reportCommitted = false;
+      let reportCommitFailed = false;
+      if (shouldCommitDailyReport()) {
+        if (!token) {
+          reportCommitFailed = true;
+          failedOperations.push(
+            'Daily report not committed: GITHUB_TOKEN missing in this environment.',
+          );
+        } else {
+          const relReportFiles = reportFiles
+            .map((f) => path.relative(this.config.rootDir, f).replace(/\\/g, '/'))
+            .filter((rel) => rel && !rel.startsWith('..'));
+          try {
+            const commitRes = await this.ecosystem.commitPushAndVerify({
+              workspaceId,
+              repoPath: this.config.rootDir,
+              repoFullName: overview.mainRepo.fullName,
+              filesToStage: relReportFiles,
+              commitMessage: `docs(reports): daily engineering report ${ist.dateIst}`,
+            });
+            reportCommitted = commitRes.verifiedOnGithub;
+            commitsCreated++;
+            if (commitRes.pushed) commitsPushed++;
+            if (commitRes.verifiedOnGithub) commitsVerified++;
+            reposUpdated.add(overview.mainRepo.fullName);
+            if (!commitRes.verifiedOnGithub) {
+              reportCommitFailed = true;
+              failedOperations.push(
+                `Daily report commit ${commitRes.commitSha.slice(0, 8)} pushed but could not be verified on GitHub.`,
+              );
+            }
+          } catch (err) {
+            // Identical report already on main (re-run same day) is not a
+            // failure: the report is already shipped.
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/empty commit|no net changes/i.test(msg)) {
+              reportCommitted = true;
+            } else {
+              reportCommitFailed = true;
+              failedOperations.push(`Daily report commit failed: ${msg}`);
+            }
+          }
+        }
+      }
 
       const finalStatus: DailyEngineeringReportDTO['status'] =
-        commitsVerified === 0 && failedOperations.length > 0
+        reportCommitFailed ||
+        (commitsVerified === 0 && failedOperations.length > 0)
           ? 'failed'
           : commitsVerified < maxCommits
             ? 'partial'
@@ -619,6 +723,7 @@ Produce exact, syntactically valid, tested file contents. Never make empty or co
         },
       });
 
+      completedReport.reportCommitted = reportCommitted;
       return completedReport;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
